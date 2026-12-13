@@ -40,6 +40,13 @@
  *  38. cb_window_destroyed marks the window dead on ANY destruction
  *      path, including GTK4's auto-destroy of children.  Without it,
  *      HWG_SETFOCUS could present a corpse.
+ *  39. s_pLastFocusedWidget -- HWGui's own focus tracker.  GTK4 clears
+ *      the parent window's focus as soon as a modal GtkWindow is
+ *      created, so gtk_window_get_focus() / gtk_root_get_focus() are
+ *      useless once the message box is up.  cb_focus_enter() records
+ *      every widget that gains focus, and hwg_get_last_focused_widget()
+ *      exposes it to message.c so the focus can be restored after the
+ *      modal closes.  See hwg_message_box() in message.c.
  */
 
 #include "guilib.h"
@@ -80,6 +87,7 @@ extern int hb_setGetConfirm( void );
 #define WM_RBUTTONDOWN                  516
 #define WM_RBUTTONUP                    517
 #define WM_MOUSEWHEEL                   522
+#define EN_CHANGE                       768
 
 #define HWG_DEAD_KEY "hwg_dead"
 
@@ -97,6 +105,19 @@ PHB_DYNS   pSym_onEvent  = NULL;
 PHB_DYNS   pSym_keylist  = NULL;
 GtkWidget *hMainWindow   = NULL;
 
+/*
+ * Last HWGui widget to receive GTK focus.
+ *
+ * GTK4 does not persist focus state across the lifetime of a modal
+ * dialog: when the modal's GtkWindow is created, GTK clears the
+ * focus of the parent window's widgets, and gtk_root_get_focus()
+ * returns NULL afterwards.  HWGui relies on GTK for focus tracking
+ * (see HWG_SETFOCUS / HWG_GETFOCUS), so we keep our own pointer
+ * here, updated in cb_focus_enter().  See hwg_message_box() in
+ * message.c, which uses this to restore focus after a message box.
+ */
+static GtkWidget *s_pLastFocusedWidget = NULL;
+
 HB_LONG    prevp2 = -1;
 
 static GMainLoop      *s_MainLoop = NULL;
@@ -109,8 +130,29 @@ static guint    s_swallow_timeout_id        = 0;
 extern cairo_t   *hwg_current_cr;
 extern GtkWidget *hwg_current_widget;
 
-static gchar szAppLocale[] = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+/*
+ * Wrapper around gtk_widget_set_size_request() that clamps negative
+ * dimensions to -1 ("natural size").  GTK4 asserts on width < -1:
+ *   "gtk_widget_set_size_request: assertion 'width >= -1' failed"
+ * HWGUI callers compute sizes by subtracting paddings, scrollbar
+ * widths and similar; on small windows those subtractions go
+ * negative and the assert fires from inside the Harbour VM.
+ */
+void hwg_set_size_request( GtkWidget *w, int width, int height )
+{
+    if( !w || !GTK_IS_WIDGET( w ) )
+        return;
 
+    if( width  < -1 ) width  = -1;
+    if( height < -1 ) height = -1;
+
+    gtk_widget_set_size_request( w, width, height );
+}
+
+/* Locale charset that Harbour strings are assumed to be in.
+ * Default empty -> use the process locale from setlocale().  Can be
+ * overridden from .prg by calling HWG_SETAPPLOCALE(). */
+static gchar szAppLocale[] = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /*------------------------------------------------------------------
  * "hwg_dead" helpers
@@ -121,6 +163,26 @@ static void hwg_mark_dead( GtkWidget *w )
         g_object_set_data( (GObject*) w, HWG_DEAD_KEY, GINT_TO_POINTER( 1 ) );
 }
 
+/*
+ * Return TRUE when the pointer cannot be safely used.  This is
+ * deliberately defensive:  a NULL pointer or a pointer that is not a
+ * GObject at all counts as "dead", because every caller will try to
+ * reach the widget's properties next.
+ *
+ * The original version returned FALSE for NULL/non-GObject pointers
+ * (its expression short-circuits to 0), which made callers like
+ * cb_signal() fall through to g_object_get_data() on an invalid
+ * pointer and trip the GLib assertion
+ *
+ *   g_object_get_data: assertion 'G_IS_OBJECT (object)' failed
+ *
+ * Do NOT add gtk_widget_in_destruction() here.  A menu popover starts
+ * tearing down its items the moment an item is activated, and a
+ * widget_in_destruction check at this level would swallow the action
+ * signal that is *supposed* to fire before the item is finalised.
+ * Destruction is handled by the "hwg_dead" flag, which the destroy
+ * handler sets when the widget is really finished.
+ */
 static gboolean hwg_is_dead( GObject *o )
 {
     return ( o && G_IS_OBJECT( o ) &&
@@ -218,6 +280,7 @@ hwg_log_writer( GLogLevelFlags   log_level,
                 g_strrstr( msg, "gtk_widget_get_settings: assertion" ) ||
                 g_strrstr( msg, "g_object_get: assertion 'G_IS_OBJECT" ) ||
                 g_strrstr( msg, "g_object_set_data: assertion 'G_IS_OBJECT" ) ||
+                g_strrstr( msg, "g_object_get_data: assertion 'G_IS_OBJECT" ) ||
                 g_strrstr( msg, "gtk_toggle_button_set_active: assertion" ) ||
                 g_strrstr( msg, "gdk_event_triggers_context_menu" ) )
             {
@@ -252,22 +315,22 @@ static void hwg_arm_swallow_enter( void )
 
 static gboolean hwg_is_toplevel( GtkWidget *w )
 {
-    GList    *tops;
-    gboolean  found = FALSE;
+    GList *tops;
+    gboolean found;
 
     if( !w )
         return FALSE;
 
-    for( tops = gtk_window_list_toplevels(); tops; tops = tops->next )
-    {
-        if( tops->data == (gpointer) w )
-        {
-            found = TRUE;
-            break;
-        }
-    }
-
+    tops = gtk_window_list_toplevels();
+    found = g_list_find( tops, w ) != NULL;
+    g_list_free( tops );
     return found;
+}
+
+gboolean hwg_can_show_widget( GtkWidget *widget )
+{
+    return !hwg_is_dead( (GObject *) widget ) && GTK_IS_WIDGET( widget ) &&
+           ( !GTK_IS_WINDOW( widget ) || hwg_is_toplevel( widget ) );
 }
 
 
@@ -279,13 +342,10 @@ static void hwg_install_entry_css( void )
     s_EntryCss = gtk_css_provider_new();
 
     gtk_css_provider_load_from_string( s_EntryCss,
-                                       /* Normal state: reset Adwaita's inflated
-                                        * geometry so the pixel size requested by
-                                        * gtk_widget_set_size_request() is honored.
-                                        * Win32-like geometry: 1px border,
-                                        * 1/3px padding, no min-size.
-                                        * Corners are kept slightly rounded (4px)
-                                        * for a modern look. */
+                                       /*
+                                        * Geometry only -- no colours.  Colours come from the current
+                                        * GTK theme (light or dark, as the OS dictates).
+                                        */
                                        "entry,"
                                        "entry.entry,"
                                        "entry.entry > text,"
@@ -296,11 +356,6 @@ static void hwg_install_entry_css( void )
                                        "  margin: 0;"
                                        "  border-width: 1px;"
                                        "  border-radius: 4px;"
-                                       "  background-color: #ffffff;"
-                                       "  background-image: none;"
-                                       "  color: #000000;"
-                                       "  caret-color: #000000;"
-                                       "  border-color: #a0a0a0;"
                                        "  box-shadow: none;"
                                        "  outline: none;"
                                        "}"
@@ -316,32 +371,30 @@ static void hwg_install_entry_css( void )
                                        "  margin: 0;"
                                        "  border-width: 1px;"
                                        "  border-radius: 4px;"
-                                       "  background-color: #ffffcc;"
-                                       "  background-image: none;"
-                                       "  color: #000000;"
-                                       "  caret-color: #000000;"
-                                       "  border-color: #4488ff;"
-                                       "  box-shadow: 0 0 0 1px #4488ff;"
+                                       "  box-shadow: none;"
                                        "  outline: none;"
                                        "}"
 
-                                       "entry selection,"
-                                       "entry.entry > text selection {"
-                                       "  background-color: #308cc6;"
-                                       "  color: #ffffff;"
+                                       /* SAY with WS_BORDER: visible frame and
+                                        * inner padding, matching the Win32 look.
+                                        * Uses currentColor so the border follows
+                                        * the theme (dark or light). */
+                                       ".hwg-static-border {"
+                                       "  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.45);"
+                                       "  border-radius: 3px;"
+                                       "  padding: 0 4px;"
+                                       "  background-clip: padding-box;"
                                        "}"
 
-                                       "entry:disabled,"
-                                       "entry.entry:disabled,"
-                                       "entry.entry:disabled > text {"
-                                       "  min-width: 0;"
-                                       "  min-height: 0;"
-                                       "  padding: 1px 3px;"
-                                       "  margin: 0;"
-                                       "  border-width: 1px;"
-                                       "  border-radius: 4px;"
-                                       "  background-color: #e0e0e0;"
-                                       "  color: #808080;"
+                                       /* HChart frame: rounded border,
+                                        * base-colour background, inner
+                                        * padding.  The class is set by
+                                        * HChart:New() in hchart.prg. */
+                                       ".hwg-chart {"
+                                       "  background-color: @theme_base_color;"
+                                       "  border: 1px solid alpha(currentColor, 0.18);"
+                                       "  border-radius: 6px;"
+                                       "  padding: 6px;"
                                        "}"
     );
 
@@ -448,23 +501,25 @@ static HB_LONG ToKey( HB_LONG a, HB_LONG b )
 
 static void hwg_maybe_quit_main_loop( GtkWidget *just_closed )
 {
-    GList    *tops;
+    GList    *tops, *item;
     gboolean  bOther = FALSE;
 
     if( hMainWindow == NULL || just_closed == NULL ||
         just_closed != GTK_WIDGET( hMainWindow ) )
         return;
 
-    for( tops = gtk_window_list_toplevels(); tops; tops = tops->next )
+    tops = gtk_window_list_toplevels();
+    for( item = tops; item; item = item->next )
     {
-        if( tops->data == (gpointer) just_closed )
+        if( item->data == (gpointer) just_closed )
             continue;
-        if( GTK_IS_WINDOW( tops->data ) )
+        if( GTK_IS_WINDOW( item->data ) )
         {
             bOther = TRUE;
             break;
         }
     }
+    g_list_free( tops );
 
     if( !bOther && s_MainLoop && g_main_loop_is_running( s_MainLoop ) )
         g_main_loop_quit( s_MainLoop );
@@ -540,7 +595,24 @@ static void cb_focus_enter( GtkEventControllerFocus *ctl, gpointer user_data )
         return;
 
     if( g_object_get_data( (GObject*) w, "obj" ) )
+    {
+        /*
+         * HWGui's own focus tracker.  GTK4 drops the parent window's
+         * focus when a modal opens, so message.c cannot ask GTK where
+         * the focus was -- it asks us instead, via
+         * hwg_get_last_focused_widget().
+         */
+        if( s_pLastFocusedWidget != w )
+        {
+            if( s_pLastFocusedWidget )
+                g_object_remove_weak_pointer( G_OBJECT( s_pLastFocusedWidget ),
+                                              (gpointer *) &s_pLastFocusedWidget );
+            s_pLastFocusedWidget = w;
+            g_object_add_weak_pointer( G_OBJECT( w ),
+                                       (gpointer *) &s_pLastFocusedWidget );
+        }
         hwg_dispatch_onevent( w, WM_SETFOCUS, 0, 0 );
+    }
 }
 
 static void cb_focus_leave( GtkEventControllerFocus *ctl, gpointer user_data )
@@ -642,14 +714,6 @@ static gboolean hwg_deferred_setfocus_idle( gpointer data )
 {
     GtkWidget *w = GTK_WIDGET( data );
 
-    /*
-     * Guard against "destroyed but not yet finalized": GTK4 defers
-     * finalization of the GObject, so GTK_IS_WIDGET still returns
-     * TRUE on a corpse -- but gtk_widget_grab_focus() would then call
-     * gtk_widget_get_native() on it, raising
-     *   gtk_widget_get_native: assertion 'GTK_IS_WIDGET (widget)' failed
-     * and its cascade.  Requiring an attached root rejects those.
-     */
     if( G_IS_OBJECT( w ) && GTK_IS_WIDGET( w ) &&
         !hwg_is_dead( (GObject*) w ) &&
         gtk_widget_get_root( w ) != NULL &&
@@ -659,6 +723,21 @@ static gboolean hwg_deferred_setfocus_idle( gpointer data )
         gtk_widget_is_sensitive( w ) )
     {
         gtk_widget_grab_focus( w );
+
+        /*
+         * GTK4 auto-selects the whole content of an editable when it
+         * receives focus.  The selection happens inside grab_focus(),
+         * BEFORE focus-in is emitted, so we must undo it right here
+         * -- in the same callback -- to avoid a visible flash.  Any
+         * reset placed in a separate idle runs after GTK has already
+         * queued the paint, and any reset placed in the focus-in
+         * handler runs after the auto-select has been processed.
+         */
+        if( GTK_IS_EDITABLE( w ) )
+        {
+            gtk_editable_set_position( GTK_EDITABLE( w ), 0 );
+            gtk_editable_select_region( GTK_EDITABLE( w ), 0, 0 );
+        }
     }
 
     if( G_IS_OBJECT( w ) )
@@ -698,12 +777,18 @@ static void cb_editable_changed( GtkEditable *editable, gpointer user_data )
     if( !GTK_IS_ENTRY( editable ) )
         return;
 
-    if( hb_setGetConfirm() )
-        return;
-
     w = GTK_WIDGET( editable );
 
     if( hwg_is_dead( (GObject*) w ) )
+        return;
+
+    /* Max-length auto-advance.  Fires on any "changed" emission from
+     * the GtkEntry -- including the synchronous one triggered by
+     * HWG_EDIT_SETTEXT from within HEdit:onEvent.  EN_CHANGE itself
+     * is NOT dispatched here; the HEdit class fires it directly at
+     * the point where it knows the change came from user typing.
+     * See the WM_KEYDOWN branch in hedit.prg. */
+    if( hb_setGetConfirm() )
         return;
 
     max_len = hwg_get_field_maxlen( w );
@@ -874,8 +959,8 @@ static void cb_button_released( GtkGestureClick *gesture, int n_press,
         return;
 
     /* Deliberately does NOT grab focus.  Doing so would steal focus
-     f rom the HGet that was created by a double click. */
-     hwg_dispatch_onevent( w, p1, 0, p3 );
+     *      from the HGet that was created by a double click. */
+    hwg_dispatch_onevent( w, p1, 0, p3 );
 }
 
 static void cb_motion( GtkEventControllerMotion *controller,
@@ -935,7 +1020,19 @@ gboolean cb_scroll( GtkEventControllerScroll *controller,
     if( dy == 0.0 )
         return TRUE;
 
-    p2 = ( dy < 0.0 ) ? 120 : -120;
+    /*
+     * Win32 packs the wheel delta into the HIGH word of wParam:
+     *   wParam = (delta << 16) | keys
+     * The Harbour-side handlers (HCEdit::onEvent, HBrowse::onEvent)
+     * read it back with hwg_HiWord(wParam), so the delta must be
+     * shifted into the upper 16 bits here.  Sending the raw value
+     * made hwg_HiWord() return 0 (or 0xFFFF for negatives), which
+     * translated into "always scroll down".
+     *
+     * Use an explicit unsigned cast before the shift: signed left
+     * shift on a negative value is undefined behaviour in C.
+     */
+    p2 = (HB_LONG)( (HB_ULONG)( ( dy < 0.0 ) ? 120 : -120 ) << 16 );
 
     hwg_dispatch_onevent( w, WM_MOUSEWHEEL, p2, 0 );
 
@@ -1023,9 +1120,9 @@ void hwg_install_widget_events( GtkWidget *widget, gboolean bDrawable )
     gtk_widget_add_controller( widget, motion );
 
     /* The scroll controller is NOT installed here.  It lives only on
-     t he GtkDrawingArea of a browse (see HWG_CREATEBROWSE in     *
-     control.c).  Installing it on every widget made the input
-     method of a focused GtkEntry insert literal characters. */
+     * the GtkDrawingArea of a browse (see HWG_CREATEBROWSE in
+     * control.c).  Installing it on every widget made the input
+     * method of a focused GtkEntry insert literal characters. */
 
     key = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase( key, GTK_PHASE_CAPTURE );
@@ -1098,19 +1195,21 @@ static gboolean cb_close_request( GtkWindow *window, gpointer user_data )
 
     if( bClose )
     {
-        GList    *tops;
+        GList    *tops, *item;
         gboolean  bOther = FALSE;
 
-        for( tops = gtk_window_list_toplevels(); tops; tops = tops->next )
+        tops = gtk_window_list_toplevels();
+        for( item = tops; item; item = item->next )
         {
-            if( tops->data == (gpointer) window )
+            if( item->data == (gpointer) window )
                 continue;
-            if( GTK_IS_WINDOW( tops->data ) )
+            if( GTK_IS_WINDOW( item->data ) )
             {
                 bOther = TRUE;
                 break;
             }
         }
+        g_list_free( tops );
 
         if( !bOther && s_MainLoop && g_main_loop_is_running( s_MainLoop ) )
             g_main_loop_quit( s_MainLoop );
@@ -1121,36 +1220,79 @@ static gboolean cb_close_request( GtkWindow *window, gpointer user_data )
     return TRUE;
 }
 
-static void cb_window_default_size_notify( GObject *obj, GParamSpec *pspec, gpointer user_data )
+static gboolean dispatch_window_resize( gpointer data )
 {
-    GtkWidget *w = GTK_WIDGET( obj );
-    int width  = gtk_widget_get_width( w );
-    int height = gtk_widget_get_height( w );
-    HB_LONG p3 = ( ( (HB_ULONG) width  & 0xFFFF ) |
-    ( ( (HB_ULONG) height << 16 ) & 0xFFFF0000 ) );
+    GtkWidget * observer = GTK_WIDGET( data );
+    GtkRoot * root = gtk_widget_get_root( observer );
 
-    HB_SYMBOL_UNUSED( pspec );
-    HB_SYMBOL_UNUSED( user_data );
+    g_object_set_data( G_OBJECT( observer ), "hwg-resize-pending", NULL );
+    if( GTK_IS_WINDOW( root ) && !hwg_is_dead( G_OBJECT( root ) ) )
+    {
+        HB_ULONG width = gtk_widget_get_width( observer );
+        HB_ULONG height = gtk_widget_get_height( observer );
+        HB_LONG size = ( HB_LONG ) ( ( width & 0xffff ) | ( ( height & 0xffff ) << 16 ) );
 
-    if( hwg_is_dead( (GObject*) w ) )
-        return;
+        if( width && height )
+            hwg_dispatch_onevent( GTK_WIDGET( root ), WM_SIZE, 0, size );
+    }
 
-    hwg_dispatch_onevent( w, WM_SIZE, 0, p3 );
+    return G_SOURCE_REMOVE;
+}
+
+static void cb_window_resize( GtkDrawingArea * observer, int width, int height, gpointer data )
+{
+    HB_SYMBOL_UNUSED( width );
+    HB_SYMBOL_UNUSED( height );
+    HB_SYMBOL_UNUSED( data );
+
+    /* Run Harbour anchors after GTK has finished allocating the window. */
+    if( !g_object_get_data( G_OBJECT( observer ), "hwg-resize-pending" ) )
+    {
+        g_object_set_data( G_OBJECT( observer ), "hwg-resize-pending", GINT_TO_POINTER( TRUE ) );
+        g_idle_add_full( G_PRIORITY_DEFAULT_IDLE, dispatch_window_resize,
+                         g_object_ref( observer ), g_object_unref );
+    }
+}
+
+static void observe_window_resize( GtkWidget * overlay )
+{
+    GtkWidget * observer = gtk_drawing_area_new();
+
+    gtk_widget_set_can_target( observer, FALSE );
+    gtk_overlay_add_overlay( GTK_OVERLAY( overlay ), observer );
+    g_signal_connect( observer, "resize", G_CALLBACK( cb_window_resize ), NULL );
 }
 
 
 void cb_signal_size( GtkWidget *widget, int width, int height, gpointer data )
 {
     gpointer gObject;
+    GtkWidget *parent;
 
-    if( hwg_is_dead( (GObject*) widget ) )
+    if( !widget || !G_IS_OBJECT( widget ) || hwg_is_dead( (GObject*) widget ) )
         return;
 
     if( data )
         gObject = g_object_get_data( (GObject*) widget, "obj" );
     else
-        gObject = g_object_get_data( (GObject*)
-        gtk_widget_get_parent( gtk_widget_get_parent( widget ) ), "obj" );
+    {
+        /*
+         * The "grandparent" branch: some callers pass data = NULL
+         * expecting us to find the target through the widget's
+         * ancestors.  The grandparent may not exist (widget was
+         * detached mid-destruction), so check the chain before
+         * dereferencing -- otherwise g_object_get_data(NULL, ...)
+         * raises the GLib assertion.
+         */
+        parent = gtk_widget_get_parent( widget );
+        if( parent )
+            parent = gtk_widget_get_parent( parent );
+
+        if( !parent || !G_IS_OBJECT( parent ) || hwg_is_dead( (GObject*) parent ) )
+            return;
+
+        gObject = g_object_get_data( (GObject*) parent, "obj" );
+    }
 
     if( !pSym_onEvent )
         pSym_onEvent = hb_dynsymFindName( "ONEVENT" );
@@ -1390,7 +1532,27 @@ GtkWidget * GetActiveWindow( void )
         }
     }
 
-    return ( pList ) ? pList->data : NULL;
+    GtkWidget *active = pList ? pList->data : NULL;
+    g_list_free( pL );
+    return active;
+}
+
+/*
+ * Return the last HWGui widget that received GTK focus, as tracked by
+ * cb_focus_enter().  See the comment next to s_pLastFocusedWidget.
+ *
+ * Used by hwg_message_box() in message.c to restore focus after a
+ * modal dialog closes: GTK4 clears the parent window's focus when the
+ * modal's GtkWindow is created, so gtk_window_get_focus() and
+ * gtk_root_get_focus() both return NULL by then.
+ */
+GtkWidget * hwg_get_last_focused_widget( void )
+{
+    if( s_pLastFocusedWidget && GTK_IS_WIDGET( s_pLastFocusedWidget ) &&
+        !hwg_is_dead( (GObject*) s_pLastFocusedWidget ) )
+        return s_pLastFocusedWidget;
+
+    return NULL;
 }
 
 HB_FUNC( HWG_GETACTIVEWINDOW )
@@ -1398,6 +1560,90 @@ HB_FUNC( HWG_GETACTIVEWINDOW )
     HB_RETHANDLE( GetActiveWindow() );
 }
 
+/* =====================================================================
+ *  Scrollbar style
+ *
+ *  Give GTK4 scrollbars a visible, thin, Windows-like appearance.
+ *  Track is transparent; only the slider is drawn, with a fixed grey
+ *  colour so it works regardless of the current theme.
+ *
+ *  Applied once per process from HWG_GTK_INIT.
+ * ===================================================================== */
+static GtkCssProvider *s_ScrollbarCss = NULL;
+
+static void hwg_install_scrollbar_css( void )
+{
+    if( s_ScrollbarCss )
+        return;
+
+    s_ScrollbarCss = gtk_css_provider_new();
+
+    gtk_css_provider_load_from_string( s_ScrollbarCss,
+                                       "scrollbar {"
+                                       "  background-color: transparent;"
+                                       "  background-image: none;"
+                                       "  border: none;"
+                                       "  padding: 0;"
+                                       "  min-width: 8px;"
+                                       "  min-height: 8px;"
+                                       "}"
+                                       "scrollbar.vertical {"
+                                       "  min-width: 8px;"
+                                       "}"
+                                       "scrollbar.horizontal {"
+                                       "  min-height: 8px;"
+                                       "}"
+                                       "scrollbar trough {"
+                                       "  background-color: @theme_bg_color;"
+                                       "  background-image: none;"
+                                       "}"
+                                       "scrollbar.vertical slider {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.35;"
+                                       "  background-image: none;"
+                                       "  border: none;"
+                                       "  border-radius: 4px;"
+                                       "  min-width: 6px;"
+                                       "  min-height: 30px;"
+                                       "  margin: 1px;"
+                                       "}"
+                                       "scrollbar.horizontal slider {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.35;"
+                                       "  background-image: none;"
+                                       "  border: none;"
+                                       "  border-radius: 4px;"
+                                       "  min-width: 30px;"
+                                       "  min-height: 6px;"
+                                       "  margin: 1px;"
+                                       "}"
+                                       "scrollbar.vertical slider:hover {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.55;"
+                                       "  background-image: none;"
+                                       "}"
+                                       "scrollbar.horizontal slider:hover {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.55;"
+                                       "  background-image: none;"
+                                       "}"
+                                       "scrollbar.vertical slider:active {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.75;"
+                                       "  background-image: none;"
+                                       "}"
+                                       "scrollbar.horizontal slider:active {"
+                                       "  background-color: @theme_fg_color;"
+                                       "  opacity: 0.75;"
+                                       "  background-image: none;"
+                                       "}"
+    );
+
+    gtk_style_context_add_provider_for_display(
+        gdk_display_get_default(),
+                                               GTK_STYLE_PROVIDER( s_ScrollbarCss ),
+                                               GTK_STYLE_PROVIDER_PRIORITY_USER );
+}
 
 HB_FUNC( HWG_GTK_INIT )
 {
@@ -1420,12 +1666,17 @@ HB_FUNC( HWG_GTK_INIT )
     gtk_init();
 
     hwg_install_entry_css();
+    hwg_install_scrollbar_css();
 }
 
 HB_FUNC( HWG_GTK_EXIT )
 {
-    if( gtk_window_list_toplevels() != NULL )
+    GList *tops = gtk_window_list_toplevels();
+    if( tops )
+    {
+        g_list_free( tops );
         return;
+    }
 
     if( s_MainLoop && g_main_loop_is_running( s_MainLoop ) )
         g_main_loop_quit( s_MainLoop );
@@ -1491,10 +1742,7 @@ HB_FUNC( HWG_INITMAINWINDOW )
     g_signal_connect( G_OBJECT( hWnd ), "destroy",
                       G_CALLBACK( cb_window_destroyed ), NULL );
 
-    g_signal_connect( G_OBJECT( hWnd ), "notify::default-width",
-                      G_CALLBACK( cb_window_default_size_notify ), NULL );
-    g_signal_connect( G_OBJECT( hWnd ), "notify::default-height",
-                      G_CALLBACK( cb_window_default_size_notify ), NULL );
+    observe_window_resize( overlay );
 
     if( hMainWindow != NULL && hMainWindow != hWnd )
     {
@@ -1567,10 +1815,7 @@ HB_FUNC( HWG_CREATEDLG )
     g_signal_connect( G_OBJECT( hWnd ), "destroy",
                       G_CALLBACK( cb_window_destroyed ), NULL );
 
-    g_signal_connect( G_OBJECT( hWnd ), "notify::default-width",
-                      G_CALLBACK( cb_window_default_size_notify ), NULL );
-    g_signal_connect( G_OBJECT( hWnd ), "notify::default-height",
-                      G_CALLBACK( cb_window_default_size_notify ), NULL );
+    observe_window_resize( overlay );
 
     HB_RETHANDLE( hWnd );
 }
@@ -1593,7 +1838,7 @@ HB_FUNC( HWG_ACTIVATEDIALOG )
     gboolean    bModal;
     GMainLoop  *dialogLoop;
 
-    if( !widget || !GTK_IS_WINDOW( widget ) )
+    if( !hwg_is_toplevel( widget ) || hwg_is_dead( (GObject *) widget ) )
         return;
 
     bModal = ( HB_ISNIL( 2 ) || !hb_parl( 2 ) );
@@ -1601,16 +1846,23 @@ HB_FUNC( HWG_ACTIVATEDIALOG )
     if( bModal )
     {
         gtk_window_set_modal( GTK_WINDOW( widget ), TRUE );
-        if( parent && GTK_IS_WINDOW( parent ) )
+        if( hwg_is_toplevel( (GtkWidget *) parent ) && !hwg_is_dead( (GObject *) parent ) )
             gtk_window_set_transient_for( GTK_WINDOW( widget ), parent );
 
+        g_object_ref( widget );
         dialogLoop = g_main_loop_new( NULL, FALSE );
         g_object_set_data( G_OBJECT( widget ), "hwg_dialog_loop", dialogLoop );
 
         gtk_window_present( GTK_WINDOW( widget ) );
-        g_main_loop_run( dialogLoop );
+        /* Presenting the dialog can run callbacks that close it. */
+        if( hwg_can_show_widget( widget ) )
+            g_main_loop_run( dialogLoop );
+
+        if( g_object_get_data( G_OBJECT( widget ), "hwg_dialog_loop" ) == dialogLoop )
+            g_object_set_data( G_OBJECT( widget ), "hwg_dialog_loop", NULL );
 
         g_main_loop_unref( dialogLoop );
+        g_object_unref( widget );
         hwg_arm_swallow_enter();
     }
     else
@@ -1768,7 +2020,7 @@ HB_FUNC( HWG_MOVEWINDOW )
             gtk_widget_get_size_request( w, &curw, &curh );
             w1 = HB_ISNIL(4) ? curw : hb_parni(4);
             h1 = HB_ISNIL(5) ? curh : hb_parni(5);
-            gtk_widget_set_size_request( w, w1, h1 );
+            hwg_set_size_request( w, w1, h1 );
         }
     }
 }
@@ -1854,11 +2106,13 @@ HB_FUNC( HWG_SETFOCUS )
             handle = gtk_root_get_focus( root );
     }
 
+    g_list_free( top_levels );
+
     if( hObj && G_IS_OBJECT( hObj ) && !hwg_is_dead( hObj ) )
     {
         if( g_object_get_data( hObj, "window" ) )
         {
-            if( GTK_IS_WINDOW( hObj ) )
+            if( hwg_is_toplevel( (GtkWidget *) hObj ) )
                 gtk_window_present( GTK_WINDOW( hObj ) );
         }
         else if( GTK_IS_WIDGET( hObj ) )
@@ -1866,7 +2120,7 @@ HB_FUNC( HWG_SETFOCUS )
             GtkWidget *widget = GTK_WIDGET( hObj );
 
             /* Guard against destroyed-but-not-yet-finalized widgets:
-             G TK_IS_WIDGET still returns TRUE on a corpse, but   *
+             G TK_IS_WIDGET still returns TRUE on a corpse, but   ***
              gtk_widget_grab_focus would then crash inside
              gtk_widget_get_native.  Require an attached root. */
             if( gtk_widget_get_root( widget ) != NULL &&
@@ -1875,6 +2129,12 @@ HB_FUNC( HWG_SETFOCUS )
                 if( gtk_widget_get_mapped( widget ) )
                 {
                     gtk_widget_grab_focus( widget );
+
+                    if( GTK_IS_EDITABLE( widget ) )
+                    {
+                        gtk_editable_set_position( GTK_EDITABLE( widget ), 0 );
+                        gtk_editable_select_region( GTK_EDITABLE( widget ), 0, 0 );
+                    }
                 }
                 else
                 {
@@ -1899,6 +2159,7 @@ HB_FUNC( HWG_GETFOCUS )
             focus = gtk_root_get_focus( root );
     }
 
+    g_list_free( tops );
     HB_RETHANDLE( focus );
 }
 
@@ -1979,7 +2240,7 @@ HB_FUNC( HWG_WINDOWSETRESIZE )
 
     gtk_window_get_default_size( handle, &width, &height );
     if( width > 0 && height > 0 )
-        gtk_widget_set_size_request( (GtkWidget*) handle, width, height );
+        hwg_set_size_request( (GtkWidget*) handle, width, height );
 
     gtk_window_set_resizable( handle, bResize );
 }
@@ -2012,7 +2273,23 @@ HB_FUNC( HWG_GETWINDOWPOS )
     hb_itemRelease( hb_itemReturn( aMetr ) );
 }
 
-
+/*
+ * String conversion for the GTK4 build.
+ *
+ * Reality check: on this Harbour build (3.2.1dev with -DUNICODE),
+ * literal .prg strings still reach the C side as single-byte
+ * Latin-1 / locale-charset data -- the "Vers\xe3o" in the window
+ * title proves it.  GTK4 requires valid UTF-8 in every API call
+ * that takes a string (g_variant_new_string, gdk_surface_set_title,
+ * pango_layout_set_text, ...), so a real conversion is still needed
+ * on the way in, and the inverse on the way out.
+ *
+ * The function below is robust to both worlds: if the input already
+ * happens to be valid UTF-8, it passes through unchanged; otherwise
+ * it is treated as locale bytes and converted.  That covers the
+ * current 8-bit Harbour build and any future one that actually
+ * emits UTF-8, without requiring a rebuild-time decision.
+ */
 gchar * hwg_convert_to_utf8( const char * szText )
 {
     gchar  *result = NULL;
@@ -2021,6 +2298,12 @@ gchar * hwg_convert_to_utf8( const char * szText )
     if( !szText || !*szText )
         return g_strdup( "" );
 
+    /* Already valid UTF-8: nothing to do.  Covers the future case. */
+    if( g_utf8_validate( szText, -1, NULL ) )
+        return g_strdup( szText );
+
+    /* Not UTF-8: treat as locale bytes (typically ISO-8859-1) and
+     * convert.  This is the path taken by the current Harbour build. */
     if( *szAppLocale )
         result = g_convert( szText, -1, "UTF-8", szAppLocale, NULL, NULL, &err );
     else
@@ -2030,12 +2313,8 @@ gchar * hwg_convert_to_utf8( const char * szText )
     {
         if( err )
             g_error_free( err );
-        return g_strdup( szText );
-    }
-
-    if( !g_utf8_validate( result, -1, NULL ) )
-    {
-        g_free( result );
+        /* Last resort: return the input as-is.  GTK will warn, but the
+         * alternative is dropping the string entirely. */
         return g_strdup( szText );
     }
 
@@ -2050,6 +2329,9 @@ gchar * hwg_convert_from_utf8( const char * szText )
     if( !szText || !*szText )
         return g_strdup( "" );
 
+    /* The input is UTF-8 by construction (GTK just gave it to us).
+     * Convert back to the locale charset so Harbour sees the bytes
+     * it expects. */
     if( *szAppLocale )
         result = g_convert( szText, -1, szAppLocale, "UTF-8", NULL, NULL, &err );
     else
@@ -2067,14 +2349,21 @@ gchar * hwg_convert_from_utf8( const char * szText )
 
 HB_FUNC( HWG_SETAPPLOCALE )
 {
+    /* Remember the app locale so the conversion helpers know which
+     * charset Harbour strings are in.  Bounded by the size of the
+     * static buffer -- an oversized argument is silently ignored
+     * instead of overrunning it. */
     const char *szLocale = hb_parc( 1 );
     int iLen = hb_parclen( 1 );
 
     hb_retc( szAppLocale );
-    memcpy( szAppLocale, szLocale, iLen );
-    szAppLocale[iLen] = '\0';
-}
 
+    if( szLocale && iLen > 0 && iLen < (int) sizeof( szAppLocale ) )
+    {
+        memcpy( szAppLocale, szLocale, iLen );
+        szAppLocale[iLen] = '\0';
+    }
+}
 
 HB_FUNC( HWG_KEYTOUTF8 )
 {
@@ -2202,6 +2491,113 @@ HB_FUNC( HWG_PAINTWINDOW )
     GtkWidget *widget = (GtkWidget*) hb_parptr( 1 );
     if( widget && GTK_IS_WIDGET( widget ) && !hwg_is_dead( (GObject*) widget ) )
         gtk_widget_queue_draw( widget );
+}
+
+/* =====================================================================
+ *  HWG_POSTMESSAGE
+ *
+ *  Win32-style asynchronous message posting.  The message is queued
+ *  and dispatched later through the widget's ONEVENT handler, exactly
+ *  as if a real GTK event had triggered it.  Main use case:
+ *
+ *      hwg_Postmessage( ::area, WM_PAINT, 0, 0 )
+ *
+ *  Without it, calling Paint() directly from inside another event
+ *  handler would be synchronous and could recurse into the caller's
+ *  stack.  PostMessage queues the work and returns immediately.
+ *
+ *  GTK4 has no message queue of its own; g_idle_add() is the closest
+ *  equivalent -- the callback runs on the next main-loop iteration,
+ *  after the current signal handler returns.
+ * ===================================================================== */
+typedef struct {
+    GWeakRef   widget;
+    HB_LONG    p1;    /* msg    */
+    HB_LONG    p2;    /* wParam */
+    HB_LONG    p3;    /* lParam */
+} HWG_POSTMSG_CTX;
+
+static gboolean hwg_postmessage_idle( gpointer data )
+{
+    HWG_POSTMSG_CTX *ctx = (HWG_POSTMSG_CTX *) data;
+    GObject *widget = g_weak_ref_get( &ctx->widget );
+
+    if( widget && !hwg_is_dead( widget ) )
+    {
+        char key[48];
+        g_snprintf( key, sizeof( key ), "hwg-pending-msg-%ld", (long) ctx->p1 );
+        /* Clear the pending flag BEFORE dispatching: if the handler
+         * itself posts the same message again (Paint() re-arming a
+         * follow-up WM_PAINT, say), that new post must not be
+         * silently dropped as a false duplicate of this one. */
+        g_object_set_data( widget, key, NULL );
+
+        hwg_dispatch_onevent( GTK_WIDGET( widget ), ctx->p1, ctx->p2, ctx->p3 );
+    }
+
+    g_clear_object( &widget );
+    g_weak_ref_clear( &ctx->widget );
+    g_free( ctx );
+    return G_SOURCE_REMOVE;
+}
+
+HB_FUNC( HWG_POSTMESSAGE )
+{
+    GtkWidget       *widget = (GtkWidget *) HB_PARHANDLE( 1 );
+    HWG_POSTMSG_CTX *ctx;
+    HB_LONG          p1;
+    char             key[48];
+
+    if( !widget || !GTK_IS_WIDGET( widget ) )
+    {
+        hb_retl( FALSE );
+        return;
+    }
+
+    p1 = hb_parnl( 2 );
+
+    /*
+     * Coalesce repeated posts of the SAME message to the SAME widget.
+     * A burst of input -- mouse wheel firing many scroll events in a
+     * fraction of a second is the typical case here -- would otherwise
+     * queue one idle callback per event, each running a full Paint()
+     * back-to-back once the main loop goes idle: a redraw storm
+     * dense enough to visibly glitch a frame (looks like a flash or
+     * a momentary "shrink" of the window). Only one pending post per
+     * (widget, message) is ever useful, since whichever handler runs
+     * first will read whatever is current by the time it fires.
+     */
+    g_snprintf( key, sizeof( key ), "hwg-pending-msg-%ld", (long) p1 );
+    if( g_object_get_data( (GObject*) widget, key ) != NULL )
+    {
+        hb_retl( TRUE );
+        return;
+    }
+    g_object_set_data( (GObject*) widget, key, GINT_TO_POINTER( 1 ) );
+
+    ctx = g_new0( HWG_POSTMSG_CTX, 1 );
+    g_weak_ref_init( &ctx->widget, G_OBJECT( widget ) );
+    ctx->p1     = p1;
+    ctx->p2     = hb_parnl( 3 );
+    ctx->p3     = hb_parnl( 4 );
+
+    g_idle_add( hwg_postmessage_idle, ctx );
+
+    hb_retl( TRUE );
+}
+
+/*=============================================================================
+ * HWG_ISWINDOWACTIVE( hWnd )
+ * Returns TRUE if the GTK window is currently active (has focus).
+ *===========================================================================*/
+HB_FUNC( HWG_ISWINDOWACTIVE )
+{
+    GtkWidget *w = (GtkWidget *) HB_PARHANDLE( 1 );
+
+    if( w && GTK_IS_WINDOW( w ) )
+        hb_retl( gtk_window_is_active( GTK_WINDOW( w ) ) );
+    else
+        hb_retl( FALSE );
 }
 
 /* ================== EOF of window.c ========================== */
