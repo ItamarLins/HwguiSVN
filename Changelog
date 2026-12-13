@@ -15,6 +15,37 @@
  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
+2026-12-13 10:53 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/gtk4/message.c
+    ! Put Yes to the left of No in hwg_MsgYesNo(), with initial focus
+      on Yes. Keep native GTK4 button styling and Alt mnemonics.
+      Let S confirm and N decline without a modifier.
+
+2026-12-13 02:52 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/gtk4/hownbtn.prg
+    ! Paint default non-flat OwnerButton backgrounds and borders with
+      theme colors, keeping text and icons visible without focus.
+
+2026-12-13 02:33 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/gtk4/control.c
+  * source/gtk4/hcheck.prg
+    ! Move focus in dialog GET order when pressing Enter, Tab, or
+      Shift+Tab on GET CHECKBOX controls, including inside tab pages.
+
+2026-12-13 00:30 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/gtk4/hbrowse.prg
+    ! Use the default cursor over browse rows and the horizontal resize
+      cursor at resizable header dividers and during column resizing.
+
+2026-12-13 00:20 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/gtk4/message.c
+    ! Let S confirm hwg_MsgYesNo() without moving focus to Yes.
+
+2026-12-12 21:58 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
+  * source/winapi/drawwidg.prg
+    ! Honor the requested width and height when HBitmap():AddFile()
+      loads a BMP without transparency on Windows.
+
 2026-12-11 18:43 UTC-0300 Itamar Lins (itamarlins/at/gmail.com)
   + contrib/qrcode/qrdecode/qrdcode_GTK4.hbp
   + contrib/hwreport/hwreport_GTK4.hbp
