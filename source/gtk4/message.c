@@ -75,20 +75,58 @@ static GtkWindow *hwg_get_parent_window( void )
     return NULL;
 }
 
+static gboolean hwg_yes_no_key_pressed( GtkEventControllerKey *controller,
+                                        guint keyval, guint keycode,
+                                        GdkModifierType state, gpointer user_data )
+{
+    GtkDialog *dialog = GTK_DIALOG( gtk_event_controller_get_widget(
+                                      GTK_EVENT_CONTROLLER( controller ) ) );
+
+    HB_SYMBOL_UNUSED( keycode );
+    HB_SYMBOL_UNUSED( user_data );
+
+    if( state & ( GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK |
+                 GDK_HYPER_MASK | GDK_META_MASK ) )
+        return FALSE;
+
+    switch( gdk_keyval_to_lower( keyval ) )
+    {
+        case GDK_KEY_s: gtk_dialog_response( dialog, GTK_RESPONSE_YES ); return TRUE;
+        case GDK_KEY_n: gtk_dialog_response( dialog, GTK_RESPONSE_NO );  return TRUE;
+        default:        return FALSE;
+    }
+}
+
 static int MessageBox( const char *cMsg, const char *cTitle,
                        int message_type, int button_type )
 {
     GtkWidget      *dialog;
     HWG_DIALOG_CTX  ctx;
     gchar          *gcptr;
+    GtkWidget      *yes = NULL;
+    gboolean        yes_no = button_type == GTK_BUTTONS_YES_NO;
 
     gcptr  = hwg_convert_to_utf8( cMsg );
     dialog = gtk_message_dialog_new( hwg_get_parent_window(),
                                      GTK_DIALOG_MODAL,
                                      message_type,
-                                     button_type, "%s",
-                                     gcptr );
+                                     yes_no ? GTK_BUTTONS_NONE : button_type,
+                                     "%s", gcptr );
     g_free( gcptr );
+
+    if( yes_no )
+    {
+        GtkEventController *keys = gtk_event_controller_key_new();
+
+        yes = gtk_dialog_add_button( GTK_DIALOG( dialog ),
+                                     g_dgettext( "gtk40", "_Yes" ), GTK_RESPONSE_YES );
+        gtk_dialog_add_button( GTK_DIALOG( dialog ),
+                               g_dgettext( "gtk40", "_No" ), GTK_RESPONSE_NO );
+        gtk_dialog_set_default_response( GTK_DIALOG( dialog ), GTK_RESPONSE_YES );
+        gtk_event_controller_set_propagation_phase( keys, GTK_PHASE_CAPTURE );
+        g_signal_connect( keys, "key-pressed", G_CALLBACK( hwg_yes_no_key_pressed ), NULL );
+        gtk_widget_add_controller( dialog, keys );
+    }
 
     if( cTitle && *cTitle )
     {
@@ -107,6 +145,8 @@ static int MessageBox( const char *cMsg, const char *cTitle,
                       G_CALLBACK( hwg_dialog_on_response ), &ctx );
 
     gtk_window_present( GTK_WINDOW( dialog ) );
+    if( yes )
+        gtk_widget_grab_focus( yes );
 
     g_main_loop_run( ctx.loop );
     g_main_loop_unref( ctx.loop );
